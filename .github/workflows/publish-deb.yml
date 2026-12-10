@@ -1,3 +1,4 @@
+
 name: Build, Publish and Verify syspulse .deb
 
 on:
@@ -14,137 +15,144 @@ jobs:
     runs-on: self-hosted
 
     steps:
+      # 1. Получение исходного кода
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Check Docker
-        shell: pwsh
-        run: |
-          docker version
-          if ($LASTEXITCODE -ne 0) {
-            throw "Docker is unavailable on the self-hosted runner."
-          }
-
+      # 2. Сборка Linux-бинарника внутри Docker
       - name: Build static Linux binary
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+
           docker run --rm `
             --mount "type=bind,source=$($env:GITHUB_WORKSPACE),target=/work" `
             -w /work `
             golang:1.21 `
-            bash -lc "mkdir -p dist && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/syspulse ."
+            bash -lc "GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/syspulse ."
 
           if ($LASTEXITCODE -ne 0) {
             throw "Go build failed."
           }
 
-      - name: Package as Debian .deb
+      # 3. Определение версии и создание Debian-пакета
+      - name: Package as .deb
         id: pack
         shell: pwsh
         run: |
-          $source = Get-Content main.go -Raw
-          if ($source -notmatch 'const Version = "([0-9.]+)"') {
-            throw "Cannot find application version in main.go"
+          $content = Get-Content main.go -Raw
+          if ($content -notmatch 'const\s+Version\s*=\s*"([^"]+)"') {
+            throw "Version not found in main.go"
           }
-          $version = $Matches[1]
-          "PKG_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "deb_path=dist/syspulse_${version}_amd64.deb" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-          $packageScript = @'
-          set -e
-          apt-get update -y
-          apt-get install -y dpkg
-          ROOT="/work/build/syspulse_${PKG_VERSION}"
-          mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin"
-          cp /work/dist/syspulse "$ROOT/usr/bin/syspulse"
-          chmod 755 "$ROOT/usr/bin/syspulse"
-          cat > "$ROOT/DEBIAN/control" <<EOF
-          Package: syspulse
-          Version: ${PKG_VERSION}
-          Section: utils
-          Priority: optional
-          Architecture: amd64
-          Maintainer: DevOps Team <devops@example.com>
-          Description: Lightweight CLI tool for a system health snapshot
-           Reads /proc and reports uptime, load average and memory info.
-          Depends: libc6 (>= 2.17)
-          EOF
-          dpkg-deb --build --root-owner-group "$ROOT" "/work/dist/syspulse_${PKG_VERSION}_amd64.deb"
-          dpkg-deb -I "/work/dist/syspulse_${PKG_VERSION}_amd64.deb"
-          '@
+          $version = $Matches[1]
+          "pkg_ver=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
           docker run --rm `
             --mount "type=bind,source=$($env:GITHUB_WORKSPACE),target=/work" `
+            -w /work `
             -e "PKG_VERSION=$version" `
-            ubuntu:22.04 bash -lc $packageScript
+            ubuntu:22.04 `
+            bash -lc '
+              set -e
+              apt-get update
+              apt-get install -y dpkg-dev
+
+              mkdir -p build/syspulse_${PKG_VERSION}/DEBIAN
+              mkdir -p build/syspulse_${PKG_VERSION}/usr/bin
+
+              cp dist/syspulse build/syspulse_${PKG_VERSION}/usr/bin/syspulse
+              chmod 755 build/syspulse_${PKG_VERSION}/usr/bin/syspulse
+
+              printf "Package: syspulse\nVersion: ${PKG_VERSION}\nSection: utils\nPriority: optional\nArchitecture: amd64\nMaintainer: DevOps Team <devops@example.com>\nDescription: Lightweight CLI tool for a system health snapshot\n Reads uptime, load average and memory info.\nDepends: libc6 (>= 2.17)\n" > build/syspulse_${PKG_VERSION}/DEBIAN/control
+
+              dpkg-deb --build --root-owner-group build/syspulse_${PKG_VERSION} dist/syspulse_${PKG_VERSION}_amd64.deb
+            '
 
           if ($LASTEXITCODE -ne 0) {
             throw "Debian package creation failed."
           }
 
-      - name: Upload .deb to Nexus APT repository
+      # 4. Публикация пакета в Nexus
+      - name: Upload .deb to Nexus
         shell: pwsh
         env:
           NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
           NEXUS_USER: ${{ secrets.NEXUS_USER }}
           NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:NEXUS_HOST) -or
-              [string]::IsNullOrWhiteSpace($env:NEXUS_USER) -or
-              [string]::IsNullOrWhiteSpace($env:NEXUS_PASSWORD)) {
-            throw "Add NEXUS_HOST, NEXUS_USER and NEXUS_PASSWORD in GitHub Actions secrets."
-          }
-
-          $deb = Get-ChildItem "dist\*.deb" | Select-Object -First 1
-          if (-not $deb) {
-            throw "The .deb package was not found."
-          }
-
-          $url = "http://$($env:NEXUS_HOST):8081/repository/syspulse/deb/binary/$env:APT_DIST/$env:APT_COMPONENT/syspulse/binary/amd64/$($deb.Name)"
-          curl.exe --fail --silent --show-error `
-            --user "$($env:NEXUS_USER):$($env:NEXUS_PASSWORD)" `
-            -H "Content-Type: application/vnd.debian.binary-package" `
-            --upload-file "$($deb.FullName)" `
-            "$url"
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Upload to Nexus failed. Check Nexus URL, credentials and repository deploy policy."
-          }
-
-          Write-Host "Package uploaded: $($deb.Name)"
-
-      - name: Verify installation through apt in clean Ubuntu
-        shell: pwsh
-        run: |
-          $verifyScript = @'
-          set -euo pipefail
-          apt-get update -y
-          apt-get install -y --no-install-recommends ca-certificates curl
-          echo "deb [trusted=yes] http://host.docker.internal:8081/repository/syspulse/ ${APT_DIST} ${APT_COMPONENT}" > /etc/apt/sources.list.d/syspulse.list
-          apt-get update
-          apt-get install -y syspulse
-          echo "---- package info ----"
-          dpkg -s syspulse | grep -E "^(Package|Version|Architecture)"
-          echo "---- version check ----"
-          syspulse --version
-          echo "---- application output ----"
-          syspulse
-          '@
-
           docker run --rm `
-            -e "APT_DIST=$env:APT_DIST" `
-            -e "APT_COMPONENT=$env:APT_COMPONENT" `
-            ubuntu:22.04 bash -lc $verifyScript
+            --mount "type=bind,source=$($env:GITHUB_WORKSPACE),target=/work" `
+            -w /work `
+            --env NEXUS_HOST `
+            --env NEXUS_USER `
+            --env NEXUS_PASSWORD `
+            --env APT_DIST=${{ env.APT_DIST }} `
+            --env APT_COMPONENT=${{ env.APT_COMPONENT }} `
+            ubuntu:22.04 `
+            bash -lc '
+              set -e
+              apt-get update
+              apt-get install -y curl
+
+              DEB="syspulse_${{ steps.pack.outputs.pkg_ver }}_amd64.deb"
+              URL="${NEXUS_HOST%/}/repository/syspulse/deb/binary/${APT_DIST}/${APT_COMPONENT}/syspulse/binary/amd64/${DEB}"
+
+              curl --fail --silent --show-error \
+                --user "${NEXUS_USER}:${NEXUS_PASSWORD}" \
+                -H "Content-Type: application/vnd.debian.binary-package" \
+                --upload-file "dist/${DEB}" \
+                "${URL}"
+
+              echo "Package uploaded to Nexus."
+            '
 
           if ($LASTEXITCODE -ne 0) {
-            throw "APT installation or verification failed."
+            throw "Nexus upload failed."
           }
 
-      - name: Save .deb as workflow artifact
+      # 5. Проверка установки через APT в Ubuntu
+      - name: Verify install via apt in Ubuntu container
+        shell: pwsh
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+        run: |
+          docker run --rm `
+            --env NEXUS_HOST `
+            --env APT_DIST=${{ env.APT_DIST }} `
+            --env APT_COMPONENT=${{ env.APT_COMPONENT }} `
+            ubuntu:22.04 `
+            bash -lc '
+              set -e
+
+              apt-get update
+              apt-get install -y ca-certificates curl
+
+              echo "deb [trusted=yes] ${NEXUS_HOST%/}/repository/syspulse/ ${APT_DIST} ${APT_COMPONENT}" \
+                > /etc/apt/sources.list.d/syspulse.list
+
+              apt-get update
+              apt-get install -y syspulse
+
+              echo "---- Installed package ----"
+              dpkg -s syspulse | grep -E "^(Package|Version|Architecture)"
+
+              echo "---- Version check ----"
+              syspulse --version
+
+              echo "Verification successful."
+            '
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "APT verification failed."
+          }
+
+      # 6. Сохранение .deb в GitHub Actions Artifacts
+      - name: Save .deb as artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: syspulse-deb
           path: dist/*.deb
-          if-no-files-found: ignore
+          if-no-files-found: warn
           retention-days: 7
