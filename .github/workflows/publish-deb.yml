@@ -1,0 +1,150 @@
+name: Build, Publish and Verify syspulse .deb
+
+on:
+  push:
+    branches: ["release"]
+  workflow_dispatch:
+
+env:
+  APT_DIST: stable
+  APT_COMPONENT: main
+
+jobs:
+  build-publish-verify:
+    runs-on: self-hosted
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Check Docker
+        shell: pwsh
+        run: |
+          docker version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Docker is unavailable on the self-hosted runner."
+          }
+
+      - name: Build static Linux binary
+        shell: pwsh
+        run: |
+          docker run --rm `
+            --mount "type=bind,source=$($env:GITHUB_WORKSPACE),target=/work" `
+            -w /work `
+            golang:1.21 `
+            bash -lc "mkdir -p dist && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o dist/syspulse ."
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Go build failed."
+          }
+
+      - name: Package as Debian .deb
+        id: pack
+        shell: pwsh
+        run: |
+          $source = Get-Content main.go -Raw
+          if ($source -notmatch 'const Version = "([0-9.]+)"') {
+            throw "Cannot find application version in main.go"
+          }
+          $version = $Matches[1]
+          "PKG_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "deb_path=dist/syspulse_${version}_amd64.deb" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          $packageScript = @'
+          set -e
+          apt-get update -y
+          apt-get install -y dpkg
+          ROOT="/work/build/syspulse_${PKG_VERSION}"
+          mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin"
+          cp /work/dist/syspulse "$ROOT/usr/bin/syspulse"
+          chmod 755 "$ROOT/usr/bin/syspulse"
+          cat > "$ROOT/DEBIAN/control" <<EOF
+          Package: syspulse
+          Version: ${PKG_VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Maintainer: DevOps Team <devops@example.com>
+          Description: Lightweight CLI tool for a system health snapshot
+           Reads /proc and reports uptime, load average and memory info.
+          Depends: libc6 (>= 2.17)
+          EOF
+          dpkg-deb --build --root-owner-group "$ROOT" "/work/dist/syspulse_${PKG_VERSION}_amd64.deb"
+          dpkg-deb -I "/work/dist/syspulse_${PKG_VERSION}_amd64.deb"
+          '@
+
+          docker run --rm `
+            --mount "type=bind,source=$($env:GITHUB_WORKSPACE),target=/work" `
+            -e "PKG_VERSION=$version" `
+            ubuntu:22.04 bash -lc $packageScript
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Debian package creation failed."
+          }
+
+      - name: Upload .deb to Nexus APT repository
+        shell: pwsh
+        env:
+          NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
+          NEXUS_USER: ${{ secrets.NEXUS_USER }}
+          NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:NEXUS_HOST) -or
+              [string]::IsNullOrWhiteSpace($env:NEXUS_USER) -or
+              [string]::IsNullOrWhiteSpace($env:NEXUS_PASSWORD)) {
+            throw "Add NEXUS_HOST, NEXUS_USER and NEXUS_PASSWORD in GitHub Actions secrets."
+          }
+
+          $deb = Get-ChildItem "dist\*.deb" | Select-Object -First 1
+          if (-not $deb) {
+            throw "The .deb package was not found."
+          }
+
+          $url = "http://$($env:NEXUS_HOST):8081/repository/syspulse/deb/binary/$env:APT_DIST/$env:APT_COMPONENT/syspulse/binary/amd64/$($deb.Name)"
+          curl.exe --fail --silent --show-error `
+            --user "$($env:NEXUS_USER):$($env:NEXUS_PASSWORD)" `
+            -H "Content-Type: application/vnd.debian.binary-package" `
+            --upload-file "$($deb.FullName)" `
+            "$url"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Upload to Nexus failed. Check Nexus URL, credentials and repository deploy policy."
+          }
+
+          Write-Host "Package uploaded: $($deb.Name)"
+
+      - name: Verify installation through apt in clean Ubuntu
+        shell: pwsh
+        run: |
+          $verifyScript = @'
+          set -euo pipefail
+          apt-get update -y
+          apt-get install -y --no-install-recommends ca-certificates curl
+          echo "deb [trusted=yes] http://host.docker.internal:8081/repository/syspulse/ ${APT_DIST} ${APT_COMPONENT}" > /etc/apt/sources.list.d/syspulse.list
+          apt-get update
+          apt-get install -y syspulse
+          echo "---- package info ----"
+          dpkg -s syspulse | grep -E "^(Package|Version|Architecture)"
+          echo "---- version check ----"
+          syspulse --version
+          echo "---- application output ----"
+          syspulse
+          '@
+
+          docker run --rm `
+            -e "APT_DIST=$env:APT_DIST" `
+            -e "APT_COMPONENT=$env:APT_COMPONENT" `
+            ubuntu:22.04 bash -lc $verifyScript
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "APT installation or verification failed."
+          }
+
+      - name: Save .deb as workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: syspulse-deb
+          path: dist/*.deb
+          if-no-files-found: ignore
+          retention-days: 7
