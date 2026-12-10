@@ -59,6 +59,7 @@ jobs:
 
       # 4. Публикация пакета в Nexus
       
+      
       - name: Upload to Nexus
         shell: pwsh
         env:
@@ -66,11 +67,10 @@ jobs:
           NEXUS_USER: ${{ secrets.NEXUS_USER }}
           NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
         run: |
-          $uploadScript = "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y curl && curl --fail --show-error --silent --user `"$env:NEXUS_USER`:$env:NEXUS_PASSWORD`" --upload-file dist/syspulse_1.2.0_amd64.deb `"$env:NEXUS_HOST/repository/syspulse/syspulse_1.2.0_amd64.deb`""
+          $uploadScript = 'apt-get update && apt-get install -y curl && curl --fail --show-error --silent -u "$NEXUS_USER:$NEXUS_PASSWORD" -F "apt.asset=@/work/dist/syspulse_1.2.0_amd64.deb" "$NEXUS_HOST/service/rest/v1/components?repository=syspulse"'
 
           docker run --rm `
             --mount "type=bind,source=$($env:GITHUB_WORKSPACE),target=/work" `
-            -w /work `
             -e NEXUS_HOST `
             -e NEXUS_USER `
             -e NEXUS_PASSWORD `
@@ -80,6 +80,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Nexus upload failed."
           }
+
 
 
       # 5. Проверка установки через APT в Ubuntu
