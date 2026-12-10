@@ -40,42 +40,22 @@ jobs:
           }
 
       # 3. Определение версии и создание Debian-пакета
-      - name: Package as .deb
-        id: pack
+      
+      - name: Package Debian file
         shell: pwsh
         run: |
-          $content = Get-Content main.go -Raw
-          if ($content -notmatch 'const\s+Version\s*=\s*"([^"]+)"') {
-            throw "Version not found in main.go"
-          }
-
-          $version = $Matches[1]
-          "pkg_ver=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $packageScript = "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y dpkg && mkdir -p build/syspulse_1.2.0/DEBIAN build/syspulse_1.2.0/usr/bin && cp dist/syspulse build/syspulse_1.2.0/usr/bin/syspulse && chmod 755 build/syspulse_1.2.0/usr/bin/syspulse && printf '%s\n' 'Package: syspulse' 'Version: 1.2.0' 'Section: utils' 'Priority: optional' 'Architecture: amd64' 'Maintainer: Syspulse' 'Description: System monitoring CLI tool' > build/syspulse_1.2.0/DEBIAN/control && dpkg-deb --build build/syspulse_1.2.0 dist/syspulse_1.2.0_amd64.deb"
 
           docker run --rm `
             --mount "type=bind,source=$($env:GITHUB_WORKSPACE),target=/work" `
             -w /work `
-            -e "PKG_VERSION=$version" `
             ubuntu:22.04 `
-            bash -lc '
-              set -e
-              apt-get update
-              apt-get install -y dpkg-dev
-
-              mkdir -p build/syspulse_${PKG_VERSION}/DEBIAN
-              mkdir -p build/syspulse_${PKG_VERSION}/usr/bin
-
-              cp dist/syspulse build/syspulse_${PKG_VERSION}/usr/bin/syspulse
-              chmod 755 build/syspulse_${PKG_VERSION}/usr/bin/syspulse
-
-              printf "Package: syspulse\nVersion: ${PKG_VERSION}\nSection: utils\nPriority: optional\nArchitecture: amd64\nMaintainer: DevOps Team <devops@example.com>\nDescription: Lightweight CLI tool for a system health snapshot\n Reads uptime, load average and memory info.\nDepends: libc6 (>= 2.17)\n" > build/syspulse_${PKG_VERSION}/DEBIAN/control
-
-              dpkg-deb --build --root-owner-group build/syspulse_${PKG_VERSION} dist/syspulse_${PKG_VERSION}_amd64.deb
-            '
+            bash -lc $packageScript
 
           if ($LASTEXITCODE -ne 0) {
             throw "Debian package creation failed."
           }
+
 
       # 4. Публикация пакета в Nexus
       - name: Upload .deb to Nexus
