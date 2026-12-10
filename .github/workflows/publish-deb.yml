@@ -58,42 +58,29 @@ jobs:
 
 
       # 4. Публикация пакета в Nexus
-      - name: Upload .deb to Nexus
+      
+      - name: Upload to Nexus
         shell: pwsh
         env:
           NEXUS_HOST: ${{ secrets.NEXUS_HOST }}
           NEXUS_USER: ${{ secrets.NEXUS_USER }}
           NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
         run: |
+          $uploadScript = "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y curl && curl --fail --show-error --silent --user `"$env:NEXUS_USER`:$env:NEXUS_PASSWORD`" --upload-file dist/syspulse_1.2.0_amd64.deb `"$env:NEXUS_HOST/repository/syspulse/syspulse_1.2.0_amd64.deb`""
+
           docker run --rm `
             --mount "type=bind,source=$($env:GITHUB_WORKSPACE),target=/work" `
             -w /work `
-            --env NEXUS_HOST `
-            --env NEXUS_USER `
-            --env NEXUS_PASSWORD `
-            --env APT_DIST=${{ env.APT_DIST }} `
-            --env APT_COMPONENT=${{ env.APT_COMPONENT }} `
+            -e NEXUS_HOST `
+            -e NEXUS_USER `
+            -e NEXUS_PASSWORD `
             ubuntu:22.04 `
-            bash -lc '
-              set -e
-              apt-get update
-              apt-get install -y curl
-
-              DEB="syspulse_${{ steps.pack.outputs.pkg_ver }}_amd64.deb"
-              URL="${NEXUS_HOST%/}/repository/syspulse/deb/binary/${APT_DIST}/${APT_COMPONENT}/syspulse/binary/amd64/${DEB}"
-
-              curl --fail --silent --show-error \
-                --user "${NEXUS_USER}:${NEXUS_PASSWORD}" \
-                -H "Content-Type: application/vnd.debian.binary-package" \
-                --upload-file "dist/${DEB}" \
-                "${URL}"
-
-              echo "Package uploaded to Nexus."
-            '
+            bash -c $uploadScript
 
           if ($LASTEXITCODE -ne 0) {
             throw "Nexus upload failed."
           }
+
 
       # 5. Проверка установки через APT в Ubuntu
       - name: Verify install via apt in Ubuntu container
